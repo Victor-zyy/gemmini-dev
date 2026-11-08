@@ -591,9 +591,11 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
       val freeSlot = OHToUInt(freeSlotOH)
       val slotsAvailable = !gatherInFlight.andR
 
+      // Gather shares the exact fixed-point scaler and its timing-mode switch.
+      // Keep the legacy path when disabled; pipeline both instances when enabled.
       val gatherScale = Module(new ExactResaddScaler(
         block_cols, inputType.getWidth, accType.getWidth,
-        UInt(slotBits.W)))
+        UInt(slotBits.W), pipelined = config.exact_resadd_pipeline))
 
       // StreamReader can retain max_in_flight_mem_reqs independent reads.
       // Couple admission to a free metadata slot so every reordered response
