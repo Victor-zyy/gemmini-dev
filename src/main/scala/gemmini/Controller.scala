@@ -246,6 +246,14 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
 
   val raw_cmd = raw_cmd_q.io.deq
 
+  // Observer only: enqueue into Gemmini, NOT LoopConv execution/acceptance.
+  if (p(RoCCRunLedDebugKey)) {
+    require(has_loop_conv, "RUN LED diagnostics require LoopConv")
+    val runLedClear = io.cmd.fire && io.cmd.bits.inst.funct === LOOP_CONV_WS_CONFIG_1
+    val runLedAccept = io.cmd.fire && io.cmd.bits.inst.funct === LOOP_CONV_WS
+    RoCCRunLedDebug.latch(runLedClear, runLedAccept, RoCCRunLedDebug.gemminiAccepted)
+  }
+
   // Exact Gather consumes only its own funct 26--29 commands. It drives a
   // dedicated read/scale/write DMA path and never allocates accumulator rows
   // or reservation-station entries.

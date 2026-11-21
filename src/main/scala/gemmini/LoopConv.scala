@@ -4,7 +4,7 @@ package gemmini
 import chisel3._
 import chisel3.util._
 import chisel3.experimental._
-import freechips.rocketchip.tile.RoCCCommand
+import freechips.rocketchip.tile.{RoCCCommand, RoCCRunLedDebug, RoCCRunLedDebugKey}
 import org.chipsalliance.cde.config.Parameters
 import GemminiISA._
 import LocalAddr._
@@ -1252,6 +1252,19 @@ class LoopConv (block_size: Int, coreMaxAddrBits: Int, reservation_station_size:
 
   cmd.ready := Mux(is_loop_cmd, !loop_being_configured.configured, !loop_configured && io.out.ready)
   arb.io.out.ready := io.out.ready
+
+
+  // Observer only: actual internal queue-head acceptance, not io.in enqueue.
+  // The first-command record is meaningful for the fenced single12 reproducer;
+  // do not interpret it as per-RUN attribution for overlapping network tiles.
+  if (p(RoCCRunLedDebugKey)) {
+    val runLedClear = cmd.fire && cmd.bits.cmd.inst.funct === LOOP_CONV_WS_CONFIG_1
+    val runLedAccept = cmd.fire && is_loop_run_cmd
+    val runLedAccepted = RoCCRunLedDebug.latch(runLedClear, runLedAccept,
+      RoCCRunLedDebug.loopAccepted)
+    val runLedCommand = !runLedClear && runLedAccepted && io.out.fire && io.out.bits.from_conv_fsm
+    RoCCRunLedDebug.latch(runLedClear, runLedCommand, RoCCRunLedDebug.firstCommand)
+  }
 
   // Wire up waiting-for-loads signals
   val ex_is_waiting_for_loads = loops(ex.io.loop_id).ex_started && !loops(ex.io.loop_id).ex_completed &&
