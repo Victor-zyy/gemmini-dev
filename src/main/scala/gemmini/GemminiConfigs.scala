@@ -111,7 +111,8 @@ case class GemminiArrayConfig[T <: Data : Arithmetic, U <: Data, V <: Data](
                                                                              tl_ext_mem_base: BigInt = 0,
                                                                              clock_gate: Boolean = false,
 
-                                                                             headerFileName: String = "gemmini_params.h"
+                                                                             headerFileName: String = "gemmini_params.h",
+                                                                             has_exact_gather_spad: Boolean = false
                                                        ) {
   require(inputType.getWidth == weightType.getWidth)
   require(!has_silu_lut || (
@@ -126,6 +127,10 @@ case class GemminiArrayConfig[T <: Data : Arithmetic, U <: Data, V <: Data](
     "Exact ResAdd requires signed INT8 elements, a signed >=32-bit accumulator, and nonlinear activations")
   require(!has_exact_gather || has_exact_resadd,
     "Exact Gather requires the Exact ResAdd fixed-point load/store datapath")
+  require(!has_exact_gather_spad || (has_exact_gather && aligned_to == 1 &&
+    inputType.getWidth == 8 && !use_shared_ext_mem && !use_tl_ext_mem &&
+    isPow2(meshColumns * tileColumns) && meshRows * tileRows == meshColumns * tileColumns),
+    "Gather SPAD v1 requires native byte-masked INT8 SPAD and square power-of-two DIM")
   val sp_width = meshColumns * tileColumns * inputType.getWidth
   val sp_bank_entries = sp_capacity match {
     case CapacityInKilobytes(kb) => kb * 1024 * 8 / (sp_banks * sp_width)
@@ -537,6 +542,9 @@ case class GemminiArrayConfig[T <: Data : Arithmetic, U <: Data, V <: Data](
 
     if (has_exact_gather) {
       header ++= "#define HAS_EXACT_GATHER\n\n"
+    }
+    if (has_exact_gather_spad) {
+      header ++= "#define HAS_EXACT_GATHER_SPAD\n\n"
     }
     if (has_layer_matmul) {
       header ++= "#define HAS_LAYER_MATMUL\n\n"

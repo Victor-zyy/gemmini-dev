@@ -259,7 +259,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
   // or reservation-station entries.
   val exact_gather = if (has_exact_gather) Some(withClock (gated_clock) {
     ExactGather(raw_cmd, meshColumns * tileColumns, coreMaxAddrBits,
-      reservation_station_entries, mvin_scale_t_bits)
+      reservation_station_entries, mvin_scale_t_bits, outer.config.has_exact_gather_spad)
   }) else None
   exact_gather.foreach(_.io.dma <> spad.module.io.exact_gather.get)
   val gather_cmd = exact_gather.map(_.io.out).getOrElse(raw_cmd)

@@ -564,6 +564,17 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
     // dedicated StreamWriter. Transaction IDs retain per-fragment destination
     // metadata while several reads and writes are in flight. No scratchpad or
     // accumulator address is allocated.
+    val gatherSpadWriter = Option.when(config.has_exact_gather_spad)(Module(
+      new ExactGatherSpadWriter(block_cols, sp_banks, sp_bank_entries,
+        coreMaxAddrBits, log2Ceil(max_in_flight_mem_reqs))))
+    gatherSpadWriter.foreach { w =>
+      w.io.in.valid := false.B
+      w.io.in.bits := DontCare
+    }
+    val gatherSpadArbiter = Option.when(config.has_exact_gather_spad)(Module(
+      new ExactGatherSpadWriteArbiter(block_cols, sp_banks, sp_bank_entries,
+        log2Ceil(max_in_flight_mem_reqs))))
+    gatherSpadArbiter.foreach(_.io.gather <> gatherSpadWriter.get.io.out)
     if (has_exact_gather) {
       val gather = io.exact_gather.get
       val gatherReader = exact_gather_reader.get.module
@@ -574,6 +585,8 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
       val slotBits = log2Ceil(max_in_flight_mem_reqs)
 
       class NativeGatherMetadata extends Bundle {
+        val dstSpad = Bool()
+        val dstLane = UInt(16.W)
         val dst = UInt(coreMaxAddrBits.W)
         val cols = UInt(16.W)
         val scale = UInt(mvin_scale_t_bits.W)
@@ -620,6 +633,10 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
         assert(gather.req.bits.cols =/= 0.U &&
           gather.req.bits.cols <= block_cols.U,
           "Native Exact Gather fragment must fit one array row")
+        gatherMetadata(freeSlot).dstSpad := gather.req.bits.dstSpad
+        gatherMetadata(freeSlot).dstLane := gather.req.bits.dstLane
+        assert(!gather.req.bits.dstSpad || config.has_exact_gather_spad.B,
+          "Gather SPAD request reached a disabled SPAD writer")
         gatherMetadata(freeSlot).dst := gather.req.bits.dst
         gatherMetadata(freeSlot).cols := gather.req.bits.cols
         gatherMetadata(freeSlot).scale := gather.req.bits.scale
@@ -665,6 +682,13 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
         }
       }
 
+      if (config.has_exact_gather_spad) {
+        val readFragmentsCompleted = RegInit(0.U(32.W))
+        when (completedGatherSlots.io.enq.fire) {
+          readFragmentsCompleted := readFragmentsCompleted + 1.U
+        }
+        dontTouch(readFragmentsCompleted); dontTouch(gatherInFlight)
+      }
       val scaleSlot = completedGatherSlots.io.deq.bits
       gatherScale.io.req.valid := completedGatherSlots.io.deq.valid
       gatherScale.io.req.bits.in := gatherData(scaleSlot)
@@ -683,7 +707,8 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
 
       val writeSlot = gatherScale.io.resp.bits.tag
       val writeMetadata = gatherMetadata(writeSlot)
-      gatherWriter.io.req.valid := gatherScale.io.resp.valid
+      val toSpad = if (config.has_exact_gather_spad) writeMetadata.dstSpad else false.B
+      gatherWriter.io.req.valid := gatherScale.io.resp.valid && !toSpad
       gatherWriter.io.req.bits.vaddr := writeMetadata.dst
       gatherWriter.io.req.bits.physical := false.B
       gatherWriter.io.req.bits.data := saturatedGatherData
@@ -694,6 +719,15 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
       gatherWriter.io.req.bits.pool_en := false.B
       gatherWriter.io.req.bits.store_en := true.B
       gatherScale.io.resp.ready := gatherWriter.io.req.ready
+      gatherSpadWriter.foreach { w =>
+        w.io.in.valid := gatherScale.io.resp.valid && toSpad
+        w.io.in.bits.row := writeMetadata.dst
+        w.io.in.bits.lane := writeMetadata.dstLane
+        w.io.in.bits.cols := writeMetadata.cols
+        w.io.in.bits.data := saturatedGatherData
+        w.io.in.bits.tag := writeSlot
+        gatherScale.io.resp.ready := Mux(toSpad, w.io.in.ready, gatherWriter.io.req.ready)
+      }
 
       when (gatherWriter.io.req.fire) {
         assert(gatherScale.io.resp.bits.last,
@@ -704,13 +738,22 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
 
       val allocatedSlots = Mux(gather.req.fire,
         UIntToOH(freeSlot, max_in_flight_mem_reqs), 0.U)
+      // A queued SPAD write retains its metadata slot until the SRAM
+      // bank actually accepts the write, not merely until scaling finishes.
+      val spadRetired = gatherSpadWriter.map { w =>
+        when (w.io.out.fire) {
+          assert(gatherInFlight(w.io.out.bits.tag), "Gather SPAD write has no live metadata slot")
+        }
+        Mux(w.io.out.fire, UIntToOH(w.io.out.bits.tag, max_in_flight_mem_reqs), 0.U)
+      }.getOrElse(0.U(max_in_flight_mem_reqs.W))
       val retiredSlots = Mux(gatherWriter.io.req.fire,
-        UIntToOH(writeSlot, max_in_flight_mem_reqs), 0.U)
+        UIntToOH(writeSlot, max_in_flight_mem_reqs), 0.U) | spadRetired
       gatherInFlight := (gatherInFlight | allocatedSlots) &
         ~retiredSlots.asUInt
 
       val gatherActive = gatherInFlight.orR || gatherReader.io.busy ||
-        gatherScale.io.resp.valid || gatherWriter.io.busy
+        gatherScale.io.resp.valid || gatherWriter.io.busy ||
+        gatherSpadWriter.map(_.io.busy).getOrElse(false.B)
       val gatherWasActive = RegNext(gatherActive, false.B)
       gather.busy := gatherActive
       gather.completed := gatherWasActive && !gatherActive
@@ -817,15 +860,18 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
 
       // Writing to the SRAM banks
       bank_ios.zipWithIndex.foreach { case (bio, i) =>
+        // Feature-off elaboration retains the original direct bank connection.
+        val writePort = gatherSpadArbiter.map(_.io.normal(i)).getOrElse(bio.write)
+        gatherSpadArbiter.foreach { a => bio.write <> a.io.bank(i) }
         val exwrite = io.srams.write(i).valid
-        io.srams.write(i).ready := bio.write.ready
+        io.srams.write(i).ready := writePort.ready
 
         // val laddr = mvin_scale_out.bits.tag.addr.asTypeOf(local_addr_t) + mvin_scale_out.bits.row
         val laddr = mvin_scale_pixel_repeater.io.resp.bits.laddr
 
         // val dmaread = mvin_scale_out.valid && !mvin_scale_out.bits.tag.is_acc &&
         val dmaread = mvin_scale_pixel_repeater.io.resp.valid && !mvin_scale_pixel_repeater.io.resp.bits.tag.is_acc &&
-          (laddr.sp_bank() === i.U) && bio.write.ready
+          (laddr.sp_bank() === i.U) && writePort.ready
 
         // We need to make sure that we don't try to return a dma read resp from both zero_writer and either mvin_scale
         // or mvin_acc_scale at the same time. The scalers always get priority in those cases
@@ -835,30 +881,30 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
           zero_writer_pixel_repeater.io.resp.bits.laddr.sp_bank() === i.U &&
           // !((mvin_scale_out.valid && mvin_scale_out.bits.last) || (mvin_scale_acc_out.valid && mvin_scale_acc_out.bits.last))
           !((mvin_scale_pixel_repeater.io.resp.valid && mvin_scale_pixel_repeater.io.resp.bits.last) || (mvin_scale_acc_out.valid && mvin_scale_acc_out.bits.last)) &&
-          bio.write.ready
+          writePort.ready
 
-        bio.write.valid := exwrite || dmaread || zerowrite
+        writePort.valid := exwrite || dmaread || zerowrite
 
         when (exwrite) {
-          bio.write.addr := io.srams.write(i).addr
-          bio.write.data := io.srams.write(i).data
-          bio.write.mask := io.srams.write(i).mask
+          writePort.addr := io.srams.write(i).addr
+          writePort.data := io.srams.write(i).data
+          writePort.mask := io.srams.write(i).mask
         }.elsewhen (dmaread) {
-          bio.write.addr := laddr.sp_row()
-          bio.write.data := mvin_scale_pixel_repeater.io.resp.bits.out.asUInt
-          bio.write.mask := mvin_scale_pixel_repeater.io.resp.bits.mask take ((spad_w / (aligned_to * 8)) max 1)
+          writePort.addr := laddr.sp_row()
+          writePort.data := mvin_scale_pixel_repeater.io.resp.bits.out.asUInt
+          writePort.mask := mvin_scale_pixel_repeater.io.resp.bits.mask take ((spad_w / (aligned_to * 8)) max 1)
 
           mvin_scale_pixel_repeater.io.resp.ready := true.B // TODO we combinationally couple valid and ready signals
         }.elsewhen (zerowrite) {
-          bio.write.addr := zero_writer_pixel_repeater.io.resp.bits.laddr.sp_row()
-          bio.write.data := 0.U
-          bio.write.mask := zero_writer_pixel_repeater.io.resp.bits.mask
+          writePort.addr := zero_writer_pixel_repeater.io.resp.bits.laddr.sp_row()
+          writePort.data := 0.U
+          writePort.mask := zero_writer_pixel_repeater.io.resp.bits.mask
 
           zero_writer_pixel_repeater.io.resp.ready := true.B // TODO we combinationally couple valid and ready signals
         }.otherwise {
-          bio.write.addr := DontCare
-          bio.write.data := DontCare
-          bio.write.mask := DontCare
+          writePort.addr := DontCare
+          writePort.data := DontCare
+          writePort.mask := DontCare
         }
       }
       banks

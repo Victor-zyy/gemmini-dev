@@ -11,6 +11,8 @@ class ExactGatherDMARequest(coreMaxAddrBits: Int, scaleBits: Int)
     extends Bundle {
   val src = UInt(coreMaxAddrBits.W)
   val dst = UInt(coreMaxAddrBits.W)
+  val dstSpad = Bool()
+  val dstLane = UInt(16.W)
   val cols = UInt(16.W)
   val scale = UInt(scaleBits.W)
   val status = new MStatus
@@ -51,7 +53,7 @@ class ExactGather(
     blockSize: Int,
     coreMaxAddrBits: Int,
     robEntries: Int,
-    scaleBits: Int)(implicit p: Parameters) extends Module {
+    scaleBits: Int, spadEnabled: Boolean = false)(implicit p: Parameters) extends Module {
 
   require(blockSize >= 2)
   require(scaleBits == 32,
@@ -95,10 +97,19 @@ class ExactGather(
 
   val currentBranch = branches(branchId)
   val remainingChannels = currentBranch.channels - channel
-  val fragmentCols = Mux(remainingChannels > blockSize.U,
-    blockSize.U, remainingChannels)
+  // SPAD is the non-transposed LoopMatmul A tile layout, not NHWC.
+  // stride is padded K in elements; dst is a linear SPAD row index.
+  val destinationColumn = currentBranch.dstOffset +& channel
+  val destinationLane = destinationColumn(log2Ceil(blockSize)-1, 0)
+  val spadMode = if (spadEnabled) dstSpad else false.B
+  val fragmentLimit = Mux(spadMode, blockSize.U - destinationLane, blockSize.U)
+  val fragmentCols = Mux(remainingChannels > fragmentLimit, fragmentLimit, remainingChannels)
   val srcAddress = currentBranch.src + row * currentBranch.srcStride + channel
   val dstAddress = dst + row * dstStride + currentBranch.dstOffset + channel
+  val spadAddress = dst +
+    ((row >> log2Ceil(blockSize)) * (dstStride >> log2Ceil(blockSize)) << log2Ceil(blockSize)) +
+    ((destinationColumn >> log2Ceil(blockSize)) << log2Ceil(blockSize)) +
+    row(log2Ceil(blockSize)-1, 0)
 
   // Non-gather commands pass through unchanged. Gather configuration and
   // execution commands are consumed locally and never enter the ROB.
@@ -108,7 +119,9 @@ class ExactGather(
 
   io.dma.req.valid := state === issueDMA
   io.dma.req.bits.src := srcAddress
-  io.dma.req.bits.dst := dstAddress
+  io.dma.req.bits.dst := Mux(spadMode, spadAddress, dstAddress)
+  io.dma.req.bits.dstSpad := spadMode
+  io.dma.req.bits.dstLane := Mux(spadMode, destinationLane, 0.U)
   io.dma.req.bits.cols := fragmentCols
   io.dma.req.bits.scale := currentBranch.scale
   io.dma.req.bits.status := savedStatus
@@ -154,8 +167,25 @@ class ExactGather(
         "Exact Gather requires one to four branches")
       assert(dstStride >= cols,
         "Exact Gather DRAM stride must cover every output column")
-      assert(!dstSpad,
-        "Native Exact Gather supports the YOLO DRAM destination only")
+      if (spadEnabled) {
+        when (dstSpad) {
+          assert((dstStride % blockSize.U) === 0.U,
+            "Gather SPAD stride must be DIM-aligned padded K")
+          assert(dstStride === (((cols +& (blockSize-1).U) >> log2Ceil(blockSize)) << log2Ceil(blockSize)),
+            "Gather SPAD stride must equal round_up(logical K, DIM)")
+          assert(branches(0).dstOffset === 0.U, "Gather SPAD branches must start at channel zero")
+          for (id <- 1 until 4) {
+            when (id.U < branchCount) {
+              assert(branches(id).dstOffset === branches(id-1).dstOffset +& branches(id-1).channels,
+                "Gather SPAD branches must cover contiguous non-overlapping channels")
+            }
+          }
+          assert(branches(branchCount-1.U).dstOffset +& branches(branchCount-1.U).channels === cols,
+            "Gather SPAD branches must cover all logical K columns")
+        }
+      } else {
+        assert(!dstSpad, "Gather SPAD destination is disabled in this configuration")
+      }
       for (id <- 0 until 4) {
         when (id.U < branchCount) {
           assert(branches(id).geometryValid && branches(id).scaleValid,
@@ -198,6 +228,13 @@ class ExactGather(
     }
   }
 
+  if (spadEnabled) {
+    val issuedFragments = RegInit(0.U(32.W))
+    when (io.dma.req.fire) { issuedFragments := issuedFragments + 1.U }
+    dontTouch(issuedFragments); dontTouch(state)
+    dontTouch(branchId); dontTouch(row); dontTouch(channel)
+  }
+
   when (state === waitDMA && io.dma.completed) {
     state := idle
   }
@@ -205,10 +242,10 @@ class ExactGather(
 
 object ExactGather {
   def apply(in: DecoupledIO[GemminiCmd], blockSize: Int,
-      coreMaxAddrBits: Int, robEntries: Int, scaleBits: Int)
+      coreMaxAddrBits: Int, robEntries: Int, scaleBits: Int, spadEnabled: Boolean = false)
       (implicit p: Parameters): ExactGather = {
     val mod = Module(new ExactGather(blockSize, coreMaxAddrBits, robEntries,
-      scaleBits))
+      scaleBits, spadEnabled))
     mod.io.in <> in
     mod
   }
