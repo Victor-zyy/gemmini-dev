@@ -53,9 +53,9 @@ class StreamReadResponse[U <: Data](spadWidth: Int, accWidth: Int, spad_rows: In
 }
 
 class StreamReader[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, U, V], nXacts: Int, beatBits: Int, maxBytes: Int, spadWidth: Int, accWidth: Int, aligned_to: Int,
-                   spad_rows: Int, acc_rows: Int, meshRows: Int, use_tlb_register_filter: Boolean, use_firesim_simulation_counters: Boolean)
+                   spad_rows: Int, acc_rows: Int, meshRows: Int, use_tlb_register_filter: Boolean, use_firesim_simulation_counters: Boolean, thesisName: String = "normal_read")
                   (implicit p: Parameters) extends LazyModule {
-  val core = LazyModule(new StreamReaderCore(config, nXacts, beatBits, maxBytes, spadWidth, accWidth, aligned_to, spad_rows, acc_rows, meshRows, use_tlb_register_filter, use_firesim_simulation_counters))
+  val core = LazyModule(new StreamReaderCore(config, nXacts, beatBits, maxBytes, spadWidth, accWidth, aligned_to, spad_rows, acc_rows, meshRows, use_tlb_register_filter, use_firesim_simulation_counters, thesisName))
   val node = core.node
 
   lazy val module = new Impl
@@ -128,7 +128,7 @@ class StreamReaderCore[T <: Data, U <: Data, V <: Data](config: GemminiArrayConf
                                                         maxBytes: Int, spadWidth: Int, accWidth: Int, aligned_to: Int,
                                                         spad_rows: Int, acc_rows: Int, meshRows: Int,
                                                         use_tlb_register_filter: Boolean,
-                                                        use_firesim_simulation_counters: Boolean)
+                                                        use_firesim_simulation_counters: Boolean, thesisName: String = "normal_read")
                                  (implicit p: Parameters) extends LazyModule {
   val node = TLClientNode(Seq(TLMasterPortParameters.v1(Seq(TLClientParameters(
     name = "stream-reader", sourceId = IdRange(0, nXacts))))))
@@ -325,6 +325,24 @@ class StreamReaderCore[T <: Data, U <: Data, V <: Data](config: GemminiArrayConf
     }
 
     io.counter.connectExternalCounter(CounterExternal.RDMA_BYTES_REC, total_bytes_read)
+    if (ThesisPerf.enabled) {
+      // A Get has one A beat even if its D response is multibeat. Count request
+      // bytes once, and response bytes per beat, never 2^size for every D beat.
+      val responseBytes = Mux(tl.d.bits.size < log2Ceil(beatBytes).U,
+        1.U(64.W) << tl.d.bits.size, beatBytes.U(64.W))
+      ThesisPerf.attach(thesisName, Seq(
+        "logical_requests" -> ThesisPerf.event(io.req.fire),
+        "logical_bytes" -> Mux(io.req.fire, io.req.bits.len * Mux(io.req.bits.has_acc_bitwidth,
+          (config.accType.getWidth / 8).U, (config.inputType.getWidth / 8).U), 0.U),
+        "TL_Get_requests" -> ThesisPerf.event(tl.a.fire),
+        "TL_requested_bytes" -> Mux(tl.a.fire, 1.U(64.W) << tl.a.bits.size, 0.U),
+        "TL_response_beats" -> ThesisPerf.event(tl.d.fire),
+        "TL_response_bytes" -> Mux(tl.d.fire, responseBytes, 0.U),
+        "TL_A_block_cycles" -> ThesisPerf.event(tl.a.valid && !tl.a.ready),
+        "TL_D_block_cycles" -> ThesisPerf.event(tl.d.valid && !tl.d.ready),
+        "TLB_miss_signal_cycles" -> ThesisPerf.event(io.tlb.resp.miss)))
+    }
+
 
     if (use_firesim_simulation_counters) {
       PerfCounter(state =/= s_idle, "rdma_active_cycles", "cycles during which the read dma is active")
@@ -354,7 +372,7 @@ class StreamWriteRequest(val dataWidth: Int, val maxBytes: Int)(implicit p: Para
 
 class StreamWriter[T <: Data: Arithmetic](nXacts: Int, beatBits: Int, maxBytes: Int, dataWidth: Int, aligned_to: Int,
                                           inputType: T, block_cols: Int, use_tlb_register_filter: Boolean,
-                                          use_firesim_simulation_counters: Boolean)
+                                          use_firesim_simulation_counters: Boolean, thesisName: String = "normal_write")
                   (implicit p: Parameters) extends LazyModule {
   val node = TLClientNode(Seq(TLMasterPortParameters.v1(Seq(TLClientParameters(
     name = "stream-writer", sourceId = IdRange(0, nXacts))))))
@@ -654,6 +672,18 @@ class StreamWriter[T <: Data: Arithmetic](nXacts: Int, beatBits: Int, maxBytes: 
 
     io.counter.connectExternalCounter(CounterExternal.WDMA_BYTES_SENT, total_bytes_sent)
     io.counter.connectExternalCounter(CounterExternal.WDMA_TOTAL_LATENCY, total_latency)
+    if (ThesisPerf.enabled) {
+      ThesisPerf.attach(thesisName, Seq(
+        "logical_requests" -> ThesisPerf.event(io.req.fire),
+        "logical_bytes" -> Mux(io.req.fire, io.req.bits.len, 0.U),
+        "TL_data_beats" -> ThesisPerf.event(tl.a.fire),
+        "TL_masked_bytes" -> Mux(tl.a.fire, PopCount(tl.a.bits.mask), 0.U),
+        "TL_acknowledgements" -> ThesisPerf.event(tl.d.fire),
+        "TL_A_block_cycles" -> ThesisPerf.event(tl.a.valid && !tl.a.ready),
+        "TL_D_block_cycles" -> ThesisPerf.event(tl.d.valid && !tl.d.ready),
+        "busy_cycles" -> ThesisPerf.event(io.busy)))
+    }
+
 
     if (use_firesim_simulation_counters) {
       PerfCounter(state =/= s_idle, "wdma_active_cycles", "cycles during which write read dma is active")

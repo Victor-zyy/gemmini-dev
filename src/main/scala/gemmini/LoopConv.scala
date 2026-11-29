@@ -1266,6 +1266,19 @@ class LoopConv (block_size: Int, coreMaxAddrBits: Int, reservation_station_size:
     RoCCRunLedDebug.latch(runLedClear, runLedCommand, RoCCRunLedDebug.firstCommand)
   }
 
+  if (ThesisPerf.enabled) {
+    ThesisPerf.attach("loopconv", Seq(
+      "slot0_configured_cycles" -> ThesisPerf.event(loops(0).configured),
+      "slot1_configured_cycles" -> ThesisPerf.event(loops(1).configured),
+      "both_slots_configured_cycles" -> ThesisPerf.event(loops(0).configured && loops(1).configured),
+      "RUN_head_accepts" -> ThesisPerf.event(cmd.fire && is_loop_run_cmd),
+      "output_block_cycles" -> ThesisPerf.event(io.out.valid && !io.out.ready),
+      "load_A_commands" -> ThesisPerf.event(ld_input.io.cmd.fire),
+      "load_B_commands" -> ThesisPerf.event(ld_weights.io.cmd.fire),
+      "load_D_commands" -> ThesisPerf.event(ld_bias.io.cmd.fire),
+      "execute_commands" -> ThesisPerf.event(ex.io.cmd.fire),
+      "store_commands" -> ThesisPerf.event(st.io.cmd.fire)))
+  }
   // Wire up waiting-for-loads signals
   val ex_is_waiting_for_loads = loops(ex.io.loop_id).ex_started && !loops(ex.io.loop_id).ex_completed &&
     !(loops(ex.io.loop_id).ld_input_completed && loops(ex.io.loop_id).ld_weights_completed &&

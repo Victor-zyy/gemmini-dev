@@ -601,6 +601,43 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
 
   //=========================================================================
   // Performance Counters Access
+  // Simulation-only, observational counter windows. The magic command is a
+  // normal COUNTER_OP read (all low control bits zero); rs2 is otherwise unused.
+  if (ThesisPerf.enabled) {
+    require(!clock_gate, "Thesis instrumentation requires an ungated Gemmini clock")
+    val marker = io.cmd.fire && io.cmd.bits.inst.funct === COUNTER_OP &&
+      io.cmd.bits.rs1 === ThesisPerf.Magic.U(64.W)
+    val begin = marker && !io.cmd.bits.rs2(0)
+    val end = marker && io.cmd.bits.rs2(0)
+    ThesisPerf.source("begin", begin)
+    ThesisPerf.source("end", end)
+    ThesisPerf.source("tag", io.cmd.bits.rs2(32, 1))
+    when(begin) { printf(p"THESIS_WINDOW begin id=${io.cmd.bits.rs2(32, 1)}\n") }
+    when(end) { printf(p"THESIS_WINDOW end id=${io.cmd.bits.rs2(32, 1)}\n") }
+    val incoming = io.cmd.bits.inst.funct
+    val config = incoming === CONFIG_CMD
+    val matmulA = RegInit(false.B)
+    val matmulB = RegInit(false.B)
+    val convB = RegInit(false.B)
+    when(io.cmd.fire && incoming === LOOP_WS_CONFIG_ADDRS_AB) {
+      matmulA := io.cmd.bits.rs1.orR
+      matmulB := io.cmd.bits.rs2.orR
+    }
+    when(io.cmd.fire && incoming === LOOP_CONV_WS_CONFIG_5) { convB := io.cmd.bits.rs1.orR }
+    ThesisPerf.attach("controller", Seq(
+      "accepted_commands" -> ThesisPerf.event(io.cmd.fire && !marker),
+      "config_commands" -> ThesisPerf.event(io.cmd.fire && config),
+      "loopconv_RUNs" -> ThesisPerf.event(io.cmd.fire && incoming === LOOP_CONV_WS),
+      "loopmatmul_RUNs" -> ThesisPerf.event(io.cmd.fire && incoming === LOOP_WS),
+      "loopmatmul_A_nonnull_RUNs" -> ThesisPerf.event(io.cmd.fire && incoming === LOOP_WS && matmulA),
+      "loopmatmul_B_nonnull_RUNs" -> ThesisPerf.event(io.cmd.fire && incoming === LOOP_WS && matmulB),
+      "loopconv_B_nonnull_RUNs" -> ThesisPerf.event(io.cmd.fire && incoming === LOOP_CONV_WS && convB),
+      "cpu_command_backpressure_cycles" -> ThesisPerf.event(io.cmd.valid && !io.cmd.ready),
+      "accelerator_busy_cycles" -> ThesisPerf.event(io.busy),
+      "ld_controller_busy_cycles" -> ThesisPerf.event(load_controller.io.busy),
+      "st_controller_busy_cycles" -> ThesisPerf.event(store_controller.io.busy),
+      "ex_controller_busy_cycles" -> ThesisPerf.event(ex_controller.io.busy)))
+  }
   //=========================================================================
 
 }

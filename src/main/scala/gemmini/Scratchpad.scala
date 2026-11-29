@@ -222,10 +222,10 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
   val exact_gather_reader = Option.when(config.has_exact_gather)(LazyModule(new StreamReader(
     config, max_in_flight_mem_reqs, dataBits, maxBytes, spad_w, spad_w,
     aligned_to, sp_banks * sp_bank_entries, acc_banks * acc_bank_entries,
-    1, use_tlb_register_filter, use_firesim_simulation_counters)))
+    1, use_tlb_register_filter, use_firesim_simulation_counters, "gather_read")))
   val exact_gather_writer = Option.when(config.has_exact_gather)(LazyModule(new StreamWriter(
     max_in_flight_mem_reqs, dataBits, maxBytes, spad_w, aligned_to, inputType,
-    block_cols, use_tlb_register_filter, use_firesim_simulation_counters)))
+    block_cols, use_tlb_register_filter, use_firesim_simulation_counters, "gather_write")))
 
   // TODO make a cross-bar vs two separate ports a config option
   // id_node :=* reader.node
@@ -755,6 +755,24 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
         gatherScale.io.resp.valid || gatherWriter.io.busy ||
         gatherSpadWriter.map(_.io.busy).getOrElse(false.B)
       val gatherWasActive = RegNext(gatherActive, false.B)
+      if (ThesisPerf.enabled) {
+        val spadCommit = gatherSpadWriter.map(_.io.out.fire).getOrElse(false.B)
+        val spadBytes = gatherSpadWriter.map(w => Mux(w.io.out.fire,
+          PopCount(w.io.out.bits.mask), 0.U)).getOrElse(0.U)
+        val spadBlocked = gatherSpadWriter.map(w => w.io.out.valid && !w.io.out.ready).getOrElse(false.B)
+        val arrayInFlight = ThesisPerf.bool("array_inflight")
+        val arrayInput = ThesisPerf.bool("array_input_progress")
+        ThesisPerf.attach("gather", Seq(
+          "active_cycles" -> ThesisPerf.event(gatherActive),
+          "fragment_requests" -> ThesisPerf.event(gather.req.fire),
+          "fragment_logical_bytes" -> Mux(gather.req.fire, gather.req.bits.cols, 0.U),
+          "metadata_full_cycles" -> ThesisPerf.event(gather.req.valid && !slotsAvailable),
+          "spad_commit_fragments" -> ThesisPerf.event(spadCommit),
+          "spad_commit_bytes" -> spadBytes,
+          "spad_writer_blocked_cycles" -> ThesisPerf.event(spadBlocked),
+          "array_inflight_overlap_cycles" -> ThesisPerf.event(gatherActive && arrayInFlight),
+          "spad_commit_and_array_input_cycles" -> ThesisPerf.event(spadCommit && arrayInput)))
+      }
       gather.busy := gatherActive
       gather.completed := gatherWasActive && !gatherActive
     }
@@ -962,6 +980,15 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
     io.dma.write.silu_lut_write.ready :=
       acc_scale_unit.io.silu_lut_write.ready
 
+    if (ThesisPerf.enabled) {
+      ThesisPerf.attach("acc_post", Seq(
+        "scale_input_rows" -> ThesisPerf.event(acc_scale_unit.io.in.fire),
+        "silu_input_rows" -> ThesisPerf.event(acc_scale_unit.io.in.fire &&
+          acc_scale_unit.io.in.bits.acc_read_resp.act === Activation.SILU),
+        "scale_output_rows" -> ThesisPerf.event(acc_scale_unit.io.out.fire),
+        "scale_output_block_cycles" -> ThesisPerf.event(acc_scale_unit.io.out.valid && !acc_scale_unit.io.out.ready),
+        "lut_write_chunks" -> ThesisPerf.event(acc_scale_unit.io.silu_lut_write.fire)))
+    }
     when (acc_scale_unit.io.in.fire) {
       write_issue_q.io.enq <> write_scale_q.io.deq
     }

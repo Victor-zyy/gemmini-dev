@@ -1001,6 +1001,19 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   cmd.ready := Mux(is_loop_cmd, !loop_being_configured.configured, !loop_configured && io.out.ready)
   arb.io.out.ready := io.out.ready
 
+  if (ThesisPerf.enabled) {
+    ThesisPerf.attach("loopmatmul", Seq(
+      "slot0_configured_cycles" -> ThesisPerf.event(loops(0).configured),
+      "slot1_configured_cycles" -> ThesisPerf.event(loops(1).configured),
+      "both_slots_configured_cycles" -> ThesisPerf.event(loops(0).configured && loops(1).configured),
+      "RUN_head_accepts" -> ThesisPerf.event(cmd.fire && is_loop_run_cmd),
+      "output_block_cycles" -> ThesisPerf.event(io.out.valid && !io.out.ready),
+      "load_A_commands" -> ThesisPerf.event(ldA.io.cmd.fire),
+      "load_B_commands" -> ThesisPerf.event(ldB.io.cmd.fire),
+      "load_D_commands" -> ThesisPerf.event(ldD.io.cmd.fire),
+      "execute_commands" -> ThesisPerf.event(ex.io.cmd.fire),
+      "store_commands" -> ThesisPerf.event(stC.io.cmd.fire)))
+  }
   // Wire up overloaded signals
   ldA.io.rob_overloaded := ld_utilization >= max_lds.U
   ldB.io.rob_overloaded := ld_utilization >= max_lds.U

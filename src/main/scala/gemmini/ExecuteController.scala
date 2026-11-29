@@ -1000,6 +1000,19 @@ class ExecuteController[T <: Data, U <: Data, V <: Data](xLen: Int, tagWidth: In
   }
 
   // Performance counter
+  if (ThesisPerf.enabled) {
+    val arrayInFlight = mesh.io.tags_in_progress.map(_.rob_id.valid).reduce(_ || _)
+    val inputProgress = mesh.io.req.fire
+    ThesisPerf.source("array_inflight", arrayInFlight)
+    ThesisPerf.source("array_input_progress", inputProgress)
+    ThesisPerf.attach("execute", Seq(
+      "array_tag_inflight_cycles" -> ThesisPerf.event(arrayInFlight),
+      "mesh_request_handshakes" -> ThesisPerf.event(inputProgress),
+      "mesh_response_handshakes" -> ThesisPerf.event(mesh.io.resp.fire),
+      "A_input_handshakes" -> ThesisPerf.event(mesh.io.a.fire),
+      "B_input_handshakes" -> ThesisPerf.event(mesh.io.b.fire),
+      "control_queue_block_cycles" -> ThesisPerf.event(mesh_cntl_signals_q.io.enq.valid && !mesh_cntl_signals_q.io.enq.ready)))
+  }
   CounterEventIO.init(io.counter)
   io.counter.connectEventSignal(CounterEvent.EXE_ACTIVE_CYCLE, control_state === compute)
   io.counter.connectEventSignal(CounterEvent.EXE_FLUSH_CYCLE,
